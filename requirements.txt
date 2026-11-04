@@ -1,0 +1,24 @@
+# Core project and evaluation dependencies
+antspyx
+matplotlib
+meshio
+monai
+nibabel
+numpy
+pandas
+Pillow
+pytorch-lightning
+PyYAML
+scikit-image
+seaborn
+SimpleITK
+scipy
+tensorboard
+torch
+torchdiffeq
+torchio
+torchvision
+vtk
+
+# Used by preprocessing and analysis scripts
+nilearn
