@@ -1,4 +1,4 @@
-# ConvNetODE: Longitudinal Image Registration with Neural ODEs
+# ConvNetODE: Longitudinal Image Registration based on a Neural ODE framework
 
 This project accompanies the manuscript *“Registration-based analysis of early brain development using spatio-temporal MRI atlases”*
 
