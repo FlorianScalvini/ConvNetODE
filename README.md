@@ -1,13 +1,13 @@
-# LIR-NODE: Longitudinal Image Registration with Neural ODEs
+# ConvNetODE: Longitudinal Image Registration with Neural ODEs
 
-This project accompanies the manuscript *“Spatiotemporal Estimation of Early Brain Deformation Using Neural ODE-Based Registration of Longitudinal MRI”*, which is currently under review.
+This project accompanies the manuscript *“Registration-based analysis of early brain development using spatio-temporal MRI atlases”*
 
 
 ## About
 
 Early brain development changes the shape of the brain, including the growth of cortical folds. This project studies those changes by registering MRI scans collected at different ages.
 
-LIR-NODE estimates a time-varying velocity field and integrates it with a Neural ODE to form a continuous deformation from the first scan to later scans. A 3-D U-Net uses the first and last MRI scans together with the current deformation state in image space. Intermediate scans guide training. The goal is to follow anatomical change while keeping the deformation smooth and regular.
+ConvNetODE estimates a time-varying velocity field and integrates it with a Neural ODE to form a continuous deformation from the first scan to later scans. A 3-D U-Net uses the first and last MRI scans together with the current deformation state in image space. Intermediate scans guide training. The goal is to follow anatomical change while keeping the deformation smooth and regular.
 
 
 ## Install
@@ -121,15 +121,9 @@ checkpoints are supported. See `python src/predict.py --help` for options.
 
 # Cite
 
-If you use LIR-NODE in your research, please cite the associated manuscript, currently under review:
+If you use ConvNetODE in your research, please cite the associated manuscript, currently under review:
 
 > *Spatiotemporal Estimation of Early Brain Deformation Using Neural ODE-Based Registration of Longitudinal MRI.* Manuscript under review.
-
-```bibtex
-@unpublished{lir_node_longitudinal_registration,
-  title = {Spatiotemporal Estimation of Early Brain Deformation Using Neural ODE-Based Registration of Longitudinal MRI},
-  note  = {Manuscript under review}
-}
 ```
 
 The author list and publication details can be added here once available.
