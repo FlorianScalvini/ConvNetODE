@@ -2,10 +2,6 @@
 
 Author : Florian Scalvini
 """
-# --- Standard library ---
-from copy import deepcopy
-from collections.abc import Sequence
-
 # --- Third-party ---
 import numpy as np
 import torch
@@ -15,30 +11,16 @@ from skimage.measure import marching_cubes
 from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
 
 
-def pad_prediction_to_gt(
-    prediction: tio.Image, ground_truth: tio.Image,
-    origin_shift_voxels: Sequence[float] | np.ndarray | None = None,
-) -> tio.Image:
+def pad_prediction_to_gt(prediction: tio.Image, ground_truth: tio.Image) -> tio.Image:
     """Restore a cropped prediction using its voxel offset in the GT affine.
 
     Matching voxel axes/spacing and an integer offset inside GT are required.
-    An explicit origin_shift_voxels corrects a known stale header in GT voxel
-    axes before padding. The input image is not modified. No resampling occurs.
+    The input image is not modified. No resampling occurs.
     """
-    # Materialize first: loading a lazy file-backed ScalarImage restores its
-    # file affine and would otherwise overwrite an in-memory origin correction.
     prediction.load()
     ground_truth.load()
     if not np.allclose(prediction.affine[:3, :3], ground_truth.affine[:3, :3], atol=1e-5):
         raise ValueError('Prediction and GT must have matching voxel axes and spacing')
-    if origin_shift_voxels is not None:
-        shift = np.asarray(origin_shift_voxels, dtype=float)
-        if shift.shape != (3,) or not np.isfinite(shift).all():
-            raise ValueError('origin_shift_voxels must contain three finite values')
-        prediction = deepcopy(prediction)
-        affine = prediction.affine.copy()
-        affine[:3, 3] += ground_truth.affine[:3, :3] @ shift
-        prediction.affine = affine
     difference = np.array(ground_truth.spatial_shape) - prediction.spatial_shape
     if np.any(difference < 0):
         raise ValueError('Prediction is larger than GT; padding cannot align it')

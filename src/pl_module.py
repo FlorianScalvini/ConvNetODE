@@ -79,7 +79,7 @@ class RegistrationLongitudinal(pl.LightningModule):
         self.lambda_jac = lambda_jac
         self.gradient_clip_norm = gradient_clip_norm
         # Loss functions and metrics
-        # window in voxels of the model grid: 11 x 2 mm = 22 mm on NewEngland (/2 resampling)
+        # LNCC window: 11 voxels of the model grid
         self.loss_sim = monai.losses.LocalNormalizedCrossCorrelationLoss(kernel_size=11) # type: ignore
         self.loss_seg = nn.MSELoss()
 

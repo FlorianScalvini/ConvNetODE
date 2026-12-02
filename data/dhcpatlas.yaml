@@ -7,6 +7,5 @@ gi_normalized: gi.csv
 t0: 21
 tn: 36
 num_classes: 20
-date_format: null
 csize: [ 192, 224, 192 ]
 rsize: [ 192, 224, 192 ]

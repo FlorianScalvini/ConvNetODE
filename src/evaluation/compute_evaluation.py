@@ -449,7 +449,6 @@ def compute_evaluation(
     compute_assd: bool = True,
     split: str = "val",
     subject_id: str | None = None,
-    flow_units: str | None = None,
     out_name: str | None = None,
     grid_spacing: float = 1.0,
 ) -> None:
@@ -472,7 +471,6 @@ def compute_evaluation(
     label_names = labels_config['class_labels']
     source_cortex_labels = list(cortex_labels)
     merge_labels = config.get("merge_labels_0_1", False)
-    predictions_merged = config.get("prediction_labels_merged", False)
     if merge_labels:
         if len(label_names) != num_classes + 1:
             raise ValueError("Merged evaluation expects original metadata with num_classes + 1 labels")
@@ -480,32 +478,17 @@ def compute_evaluation(
         label_names = ["background_CSF", *label_names[2:]]
 
     def evaluation_labels(path: str, prediction: bool = False) -> tio.LabelMap:
-        """Load labels and check they fit the configured class range."""
-        labels = load_labels(path, merge_labels_0_1=merge_labels and not (prediction and predictions_merged))
+        """Load labels and check they fit the configured class range.
+
+        With merge_labels_0_1 the ground truth is merged here; predictions are
+        already merged, because they are warped from merged training labels.
+        """
+        labels = load_labels(path, merge_labels_0_1=merge_labels and not prediction)
         if labels.data.min() < 0 or labels.data.max() >= num_classes:
-            raise ValueError(f"Labels in {path} exceed evaluation range 0..{num_classes - 1}; check prediction_labels_merged")
+            raise ValueError(f"Labels in {path} exceed evaluation range 0..{num_classes - 1}")
         return labels
 
     name_methods = out_name or Path(prediction_dir).resolve().name
-    corrections = config.get("evaluation_origin_corrections", {})
-    correction = corrections.get(name_methods, corrections.get("default"))
-
-    def align_prediction(image: tio.Image, gt: tio.Image) -> tio.Image:
-        """Restore a prediction to the ground-truth voxel grid."""
-        shift = None
-        if correction is not None:
-            expected_shape = tuple(correction["prediction_shape"])
-            # The configured correction only describes legacy cropped exports.
-            # Full-grid and other exports must be aligned using their own affine.
-            if image.spatial_shape == expected_shape:
-                shift = correction["shift_voxels"]
-        return pad_prediction_to_gt(image, gt, origin_shift_voxels=shift)
-
-    if correction is not None:
-        print(
-            f"Origin correction for {name_methods}: {correction['shift_voxels']} GT voxels "
-            f"only for shape {tuple(correction['prediction_shape'])}; other shapes use their affine"
-        )
     # Save paths for results
     results_dir = os.path.join("../methods/results", dataset_name, name_methods)
     if os.path.exists(results_dir):
@@ -549,8 +532,8 @@ def compute_evaluation(
         os.makedirs(split_path, exist_ok=True)
         for i in range(len(predicted_images)):
             gt_labels = evaluation_labels(ground_truth_sessions[i][2])
-            img = align_prediction(tio.ScalarImage(predicted_images[i]), gt_labels)
-            pred_labels = align_prediction(evaluation_labels(predicted_segmentations[i], prediction=True), gt_labels)
+            img = pad_prediction_to_gt(tio.ScalarImage(predicted_images[i]), gt_labels)
+            pred_labels = pad_prediction_to_gt(evaluation_labels(predicted_segmentations[i], prediction=True), gt_labels)
             subject = rescale_int(tio.Subject(image=img, label=pred_labels))
             slice_idx = subject.image.data.shape[1 + slice_spatial_axis(plane_idx)] // 2
             img_slice = get_slice(subject.image.data.float(), slice_idx, plane_idx=plane_idx)
@@ -579,7 +562,7 @@ def compute_evaluation(
             writer.writerow(["time", "cortex_assd_mm"])
             for i, path in enumerate(predicted_segmentations):
                 gt = evaluation_labels(ground_truth_sessions[i][2])
-                pred = align_prediction(evaluation_labels(path, prediction=True), gt)
+                pred = pad_prediction_to_gt(evaluation_labels(path, prediction=True), gt)
                 assd = cortex_assd(pred, gt, cortex_labels)
                 assd_cache[i] = assd
                 writer.writerow([ground_truth_sessions[i][0], assd])
@@ -602,7 +585,7 @@ def compute_evaluation(
             for i in range(len(predicted_segmentations)):
                 print(predicted_segmentations[i])
                 gt_labels = evaluation_labels(ground_truth_sessions[i][2])
-                pred_labels = align_prediction(evaluation_labels(predicted_segmentations[i], prediction=True), gt_labels)
+                pred_labels = pad_prediction_to_gt(evaluation_labels(predicted_segmentations[i], prediction=True), gt_labels)
                 pred_1h = tio.OneHot(num_classes=num_classes)(pred_labels).data
                 gt_1h = tio.OneHot(num_classes=num_classes)(gt_labels).data
                 rst = dice(y_pred=pred_1h.unsqueeze(0), y=gt_1h.unsqueeze(0))
@@ -631,7 +614,7 @@ def compute_evaluation(
                 mask = np.max(pred_argmax.squeeze().numpy(), axis=slice_spatial_axis(plane_idx))
                 slice_seg = get_slice(pred_argmax, slice_idx, plane_idx=plane_idx)
 
-                img = align_prediction(tio.ScalarImage(predicted_images[i]), gt_labels)
+                img = pad_prediction_to_gt(tio.ScalarImage(predicted_images[i]), gt_labels)
                 mask = pred_labels.data
 
                 if mask.shape[0] != 1:
@@ -701,9 +684,7 @@ def compute_evaluation(
             for i in range(len(predicted_flows)):
                 age = ground_truth_sessions[i][0]
                 try:
-                    flow_image = load_voxel_displacement(
-                        predicted_flows[i], units=flow_units or config.get("flow_units", "auto")
-                    )
+                    flow_image = load_voxel_displacement(predicted_flows[i])
                 except (OSError, EOFError, zlib.error) as error:   # corrupted .nii.gz: keep the time axis
                     print(f"WARNING: unreadable flow {predicted_flows[i]} ({error}); NaN row, no slice")
                     writer.writerow([age, float("nan"), float("nan")])
@@ -799,10 +780,7 @@ def compute_evaluation(
         os.makedirs(vtk_path, exist_ok=True)
         for segmentation, output_path in zip(predicted_segmentations, predicted_vtk_files):
             if not os.path.isfile(output_path):
-                create_cortex_surface(
-                    segmentation, output_path,
-                    cortex_labels if merge_labels and predictions_merged else source_cortex_labels,
-                )
+                create_cortex_surface(segmentation, output_path, cortex_labels)   # predictions are merged
 
     # Step 4 : Compute the GI metric
     if compute_gi:
@@ -897,11 +875,6 @@ if __name__ == '__main__':
         help='Subject to evaluate when the manifest contains multiple subjects.',
     )
     parser.add_argument(
-        '--flow_units', choices=('auto', 'voxel', 'ras_mm', 'voxel_mm'), default=None,
-        help='Units of the exported flows (overrides flow_units of the dataset yaml). '
-             'Baseline exports (SVF-LIN, SVF-INT, MLP, NODER, HH) use voxel_mm.',
-    )
-    parser.add_argument(
         '--out_name',
         help='Output folder name under methods/results/<dataset>/ (default: basename of --pred).',
     )
@@ -924,7 +897,6 @@ if __name__ == '__main__':
         compute_assd=args.assd,
         split=args.split,
         subject_id=args.subject_id,
-        flow_units=args.flow_units,
         out_name=args.out_name,
         grid_spacing=args.grid_spacing,
     )

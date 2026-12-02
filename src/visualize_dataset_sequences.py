@@ -39,9 +39,9 @@ def signed_difference_rgb(reference: np.ndarray, image: np.ndarray) -> np.ndarra
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, required=False, default=Path("/media/florian/SamsungDisk/Postdoc/Datasets/ADNI_crop"))
+    parser.add_argument("--root", type=Path, required=True, help="Dataset folder (root_dir of the dataset YAML)")
     parser.add_argument("--json", type=Path, help="Default: <root>/data.json")
-    parser.add_argument("--output", type=Path, help="Default: ./qc_axial")
+    parser.add_argument("--output", type=Path, help="Default: <root>/qc_axial")
     args = parser.parse_args()
 
     root = args.root.resolve()

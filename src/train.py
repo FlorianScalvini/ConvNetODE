@@ -94,7 +94,7 @@ def parse_args() -> Namespace:
     parser.add_argument(
         "--dataset",
         type=str,
-        default="/home/florian/PyCharmMiscProject/data/newengland.yaml",
+        default="data/macaque.yaml",
         help="Path to the dataset configuration file.",
     )
     parser.add_argument(
