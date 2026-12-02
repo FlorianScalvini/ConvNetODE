@@ -14,10 +14,16 @@ def load_voxel_displacement(path: str, units: str = "auto") -> tio.ScalarImage:
 
     Auto selects RAS millimetres for NIfTI intent 1006 (the validation
     export convention), and voxel units otherwise. External exporters with
-    different conventions must specify units explicitly.
+    different conventions must specify units explicitly:
+
+    * ``voxel``    - components along the voxel axes, in voxels;
+    * ``ras_mm``   - world (RAS) vectors in mm, converted with the affine;
+    * ``voxel_mm`` - components along the voxel axes, in mm (divided by the
+      voxel size of each axis). This is the convention of the baseline
+      exports (SVF-LIN, SVF-INT, MLP, NODER, HH; intent 1007).
     """
-    if units not in ("auto", "voxel", "ras_mm"):
-        raise ValueError("Flow units must be auto, voxel, or ras_mm")
+    if units not in ("auto", "voxel", "ras_mm", "voxel_mm"):
+        raise ValueError("Flow units must be auto, voxel, ras_mm, or voxel_mm")
     nifti = nib.load(str(path))
     if units == "auto":
         units = "ras_mm" if int(nifti.header["intent_code"]) == 1006 else "voxel"
@@ -36,4 +42,7 @@ def load_voxel_displacement(path: str, units: str = "auto") -> tio.ScalarImage:
             raise ValueError(f"RAS-mm conversion requires an affine in mm, got {spatial_units}")
         linear = torch.as_tensor(np.array(nifti.affine[:3, :3]), dtype=data.dtype)
         data = torch.linalg.solve(linear, data.reshape(3, -1)).reshape_as(data)
+    elif units == "voxel_mm":
+        spacing = np.linalg.norm(np.array(nifti.affine[:3, :3]), axis=0)  # voxel size of each array axis
+        data = data / torch.as_tensor(spacing, dtype=data.dtype).view(3, 1, 1, 1)
     return tio.ScalarImage(tensor=data, affine=nifti.affine)

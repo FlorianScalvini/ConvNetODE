@@ -39,9 +39,66 @@ Training uses NIfTI MRI scans, segmentation labels, two JSON manifests, and a YA
 }
 ```
 
-Edit a YAML file in `data/` for your dataset. Training requires `name`, `root_dir`, `train_json`, `val_json`, `t0`, `tn`, `csize`, and `rsize`. Set `root_dir` to the dataset directory. Session image and segmentation paths are appended to `root_dir`, so write them as root-relative paths beginning with `/`. `t0` and `tn` define the age range used for time normalization; `csize` and `rsize` are the crop and model input sizes.
+Manifest fields:
 
-Some YAML files are for other workflows. For example, `data/gholipour.yaml` uses a CSV format and cannot be used directly with `src/train.py`. Update example paths to locations on your machine.
+- `subject_id`: used by `compute_evaluation.py --subject_id` when a manifest holds several subjects.
+- `image`: NIfTI path relative to `root_dir`, starting with `/` (see `root_dir` below).
+- `segmentation`: label map, same convention. Omit it for image-only datasets and train with `--lambda_seg 0 --lambda_sim 1`. Evaluation needs it.
+- `age`: acquisition age, in any unit (days, weeks, months) as long as `t0` and `tn` use the same one. Sessions are sorted by age when loaded, so their order in the file does not matter.
+
+### Dataset YAML
+
+Each dataset, and each variant of a dataset (for example a subsampled training set), has its own YAML file in `data/`. The example paths point to the author's machine; change `root_dir` before use.
+
+```yaml
+name: 'macaque'                       # output folder name
+root_dir: /path/to/Macaque_Atlas      # dataset folder
+train_json: data.json                 # training manifest
+val_json: data.json                   # validation manifest
+label_metadata: labels_metadata.json  # label names and cortex label (evaluation)
+gi_normalized: gi.csv                 # reference GI curve (evaluation)
+t0: 85                                # age mapped to time 0
+tn: 155                               # age mapped to time 1
+num_classes: 11                       # number of labels, background included (evaluation)
+csize: [ 128, 160, 128 ]              # crop / pad size (voxels)
+rsize: [ 128, 160, 128 ]              # network input size (voxels)
+```
+
+**Data and training** (`src/train.py`, `src/test.py`, and evaluation):
+
+| Key | Required | Description |
+|---|---|---|
+| `name` | yes | Name of the output folders. Training writes to `results/<name>/train/<timestamp>/`, `test.py` to `results/<name>/test/`, evaluation to `methods/results/<name>/`. Give each variant its own name (for example `macaque_div3`) so that runs are not mixed. |
+| `root_dir` | yes | Dataset folder. The session paths of the manifests are appended to it as plain strings (`root_dir + image`), so they must start with `/`. |
+| `train_json` | yes | Training manifest, relative to `root_dir` (an absolute path also works). The model learns only from the ages listed here. |
+| `val_json` | yes | Validation manifest. Validation integrates each sequence from its first to its last session and scores every session, so it can contain ages missing from `train_json`; these are scored as held-out ages. `compute_evaluation.py` reads it by default (`--split val`). |
+| `test_json` | no | Manifest for `src/test.py` and `compute_evaluation.py --split test`. `test.py` falls back to `val_json`. |
+| `t0`, `tn` | yes | Time scale. Every age becomes `(age - t0) / (tn - t0)`, so `t0` maps to 0 and `tn` to 1; normally they are the first and last ages of the dataset. They have three effects: **(1)** the RK4 step is fixed at 0.05 on this scale, so the full `[t0, tn]` range takes about 20 steps, and a range much wider than the data gives fewer steps per sequence; **(2)** the network receives the start age and the interval length on this scale, so a checkpoint must be used with the `t0`/`tn` it was trained with; **(3)** the subsampled variants of a dataset must keep the values of the full dataset (for example `macaque_div3` keeps 85 / 155) so that their results compare. |
+| `csize` | yes | `[D, H, W]` size of `tio.CropOrPad`, applied first at the native resolution. It crops or zero-pads around the volume centre and must contain the whole brain. |
+| `rsize` | yes | `[D, H, W]` size of `tio.Resize`, applied after the crop: the grid the network works on. `rsize = csize` keeps the native resolution; `rsize = csize / 2` halves it and uses much less GPU memory. Each dimension must be divisible by 16 (four stride-2 levels in the U-Net). Saved outputs are resampled back to the original grid. |
+| `merge_labels_0_1` | no (false) | Merges labels 0 and 1 when label maps are loaded: every label is lowered by one, with a floor at 0. It is used for Babofet, where label 1 (CSF) joins the background. It applies to training, validation and evaluation alike. |
+
+**Evaluation only** (`src/evaluation/compute_evaluation.py`):
+
+| Key | Required | Description |
+|---|---|---|
+| `label_metadata` | for evaluation | JSON file relative to `root_dir`, with `num_classes`, `class_labels` (label names in label order) and `CortexIndex` (label(s) of the cortex, used for the cortex Dice, the cortex ASSD, the surfaces and the GI). `null` for image-only datasets. |
+| `num_classes` | for evaluation | Number of labels including the background. Labels are one-hot encoded as `0 … num_classes-1`, and evaluation stops on any label outside that range. With `merge_labels_0_1`, give the count after merging. Training does not use it: it reads the number of labels from the label maps. |
+| `gi_normalized` | no | Reference gyrification index of the atlas, relative to `root_dir`: a whitespace-separated file with the columns `time GI Normalized_GI`, one row per age. It is used to compute the GI error. `null` skips that comparison. `--gi_normalized` overrides it. |
+| `prediction_labels_merged` | no (false) | Only used with `merge_labels_0_1`. `true` if the predictions were saved already merged (labels `0 … num_classes-1`); `false` if they still use the original labels and must be merged like the ground truth. |
+| `flow_units` | no (`auto`) | How the displacement fields are read. `auto`: NIfTI intent 1006 (this project's exports) is read as RAS vectors in mm, anything else as voxels. `voxel`: components along the voxel axes, in voxels. `ras_mm`: RAS vectors in mm. `voxel_mm`: components along the voxel axes, in mm (the baseline exports: SVF-LIN, SVF-INT, MLP, NODER, HH, SGDIR, SyN, uniGradICON). `--flow_units` overrides it. |
+| `evaluation_origin_corrections` | no | For old exports whose affine origin is wrong. Each key is a method folder name (`--out_name`, or the folder name of `--pred`) or `default`. Each value has `prediction_shape`, the exact shape of the affected predictions (any other shape is aligned with its own affine), and `shift_voxels`, the voxel shift that puts them back on the ground-truth grid. Only `ferret.yaml` uses it. |
+
+**Ignored keys.** `date_format`, `use_absolute_age`, `use_augmentation`, `relative_age`, `load_surface` and `csv_path` are left over from older versions; the current code does not read them (in particular, training uses no data augmentation). `data/gholipour.yaml` describes its data with a CSV file (`csv_path`) and cannot be used with `src/train.py`.
+
+**Subsampled variants.** To train on fewer ages, copy the dataset YAML and change only `name` and `train_json`. Keep `val_json` on the full manifest so that the removed ages are still scored, and keep `t0` and `tn`. For example, `data/macaque_div3.yaml` trains on 85, 122 and 155 days and validates on all 7 ages:
+
+```yaml
+name: 'macaque_div3'
+train_json: data_train_div3.json   # sessions at 85, 122, 155 days
+val_json: data.json                # all 7 sessions
+# all other keys as in macaque.yaml
+```
 
 ## Train
 
@@ -54,7 +111,6 @@ Useful options:
 - `--max_epochs 5000`: maximum training epochs.
 - `--learning_rate 1e-4`: initial learning rate.
 - `--num_workers 4`: data loading workers.
-- `--use_augmentation` or `--no-use_augmentation`: override the YAML setting.
 - `--checkpoint PATH`: resume from a Lightning `.ckpt` file.
 
 See all options with `python src/train.py --help`. Batch size must be `1` because subjects have different numbers of sessions.
@@ -79,12 +135,13 @@ tensorboard --logdir results
 src/
   dataloader/  dataset and data-loading code
   model/       U-Net and Neural ODE registration model
-  losses/      training losses and deformation regularizers
   metrics/     image, surface, and deformation evaluation metrics
-  utils/       warping, grids, Jacobians, image helpers, and I/O
+  utils/       losses, warping, grids, Jacobians, optimiser, image helpers, and I/O
   evaluation/  post-training evaluation pipeline
   pl_module.py Lightning training and validation orchestration
   train.py     command-line training entry point
+  test.py      evaluation of a trained model on test_json
+  predict.py   inference on any manifest
 ```
 
 The registration model lives in `model/`; reusable registration operations
@@ -120,10 +177,5 @@ checkpoints are supported. See `python src/predict.py --help` for options.
 
 
 # Cite
-
-If you use ConvNetODE in your research, please cite the associated manuscript, currently under review:
-
-> *Spatiotemporal Estimation of Early Brain Deformation Using Neural ODE-Based Registration of Longitudinal MRI.* Manuscript under review.
-```
 
 The author list and publication details can be added here once available.

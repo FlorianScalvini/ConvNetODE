@@ -1,0 +1,23 @@
+name: 'newengland_synthmorph'   # results/newengland_synthmorph/... (kept apart from the old upright runs)
+# Preprocessing v2 (derivatives/upright_synthmorph, script
+# preprocess_newengland_synthmorph.py): same scheme/grid/split as upright/, but the
+# within-subject AFFINE (session -> last session) and the RIGID upright (last -> MNI152)
+# are computed with SynthMorph instead of SimpleITK Mattes-MI, which left 3-10 mm /
+# up to 10 deg pose errors on many sessions (val NCC vs last 0.73 -> ~0.96 for
+# intermediates). Single resampling, 160x224x224, intensity [0,1]. Image-only
+# (--lambda_seg 0 --lambda_sim > 0).
+root_dir: /run/media/florian/SamsungDisk/Postdoc/Datasets/NewEngland/derivatives/upright_synthmorph
+train_json: data_train_synthmorph.json
+val_json: data_val_synthmorph.json
+label_metadata: null
+gi_normalized: null
+t0: 0
+tn: 124
+num_classes: null
+date_format: null
+# Half-size test: no crop (full FOV), uniform /2 resample → isotropic 2 mm.
+# Absolute age is kept: relative_age is left unset (false), so the dataloader
+# normalizes with age / (tn - t0) over the whole [t0, tn] window.
+csize: [ 160, 224, 224 ]
+rsize: [ 80, 112, 112 ]
+use_absolute_age: true

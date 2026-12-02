@@ -1,26 +1,15 @@
-"""Visualization helpers for deformation grids.
-
-Author : Florian Scalvini
-"""
-
-# --- Standard library ---
+import numpy as np
+import torch
+import matplotlib.pyplot as plt
+from PIL import Image
 import io
 
-# --- Third-party ---
-import matplotlib.pyplot as plt
-from matplotlib.figure import Figure
-import torch
-from PIL import Image
 
-
-def plt_grid(xy: torch.Tensor, ratio: float = 0.8) -> tuple[Image.Image, Figure]:
+def plt_grid(xy: torch.Tensor, ratio=0.8):
     """
     Plots the 2D grid
     Args:
         xy (torch.Tensor): generated grids [h, w]
-
-    Returns:
-        The rendered grid image and its Matplotlib figure.
     """
 
     # Figure size in inches = pixels / DPI
@@ -59,3 +48,46 @@ def plt_grid(xy: torch.Tensor, ratio: float = 0.8) -> tuple[Image.Image, Figure]
     buf.close()
 
     return image, fig
+
+
+def plt_forward_grid(phi: np.ndarray, spacing: float = 3.0, height_px: int = 1000,
+                     linewidth: float = 0.8) -> Image.Image:
+    """Draw the regular t0 grid carried to time t by a pull-back map.
+
+    The model warps with warped(x) = I0(phi(x)), so phi maps each pixel of the
+    time-t slice back to its source position at t0.  The t0 grid line
+    "source coordinate = k * spacing" is therefore the level set
+    phi_c(x) = k * spacing, drawn in the time-t frame (same frame as the warped
+    image and the Jacobian slice).
+
+    Args:
+        phi: (2, H, W) in-plane source coordinates (voxel units) of every
+             pixel of the displayed slice, already cropped and rotated like
+             the other slices.  NaN marks padding and is left blank.
+        spacing: grid spacing in source voxels.
+        height_px: output image height; the width keeps square pixels.
+        linewidth: line width in points.
+    """
+    h, w = phi.shape[1:]
+    dpi = 100
+    fig = plt.figure(figsize=(height_px * w / h / dpi, height_px / dpi), dpi=dpi)
+    ax = fig.add_axes([0, 0, 1, 1])
+    fig.patch.set_facecolor('white')
+    ax.set_facecolor('white')
+    for component in phi:
+        component = np.ma.masked_invalid(component)
+        if component.count() == 0:
+            continue
+        levels = np.arange(np.ceil(component.min() / spacing) * spacing, component.max() + 1e-6, spacing)
+        if len(levels):
+            ax.contour(component, levels=levels, colors='k', linewidths=linewidth)
+    ax.set_xlim(-0.5, w - 0.5)
+    ax.set_ylim(h - 0.5, -0.5)        # row 0 at the top, as in imshow / the PNG slices
+    ax.axis('off')
+    buf = io.BytesIO()
+    fig.savefig(buf, format='png', dpi=dpi, bbox_inches=None, pad_inches=0, transparent=False)
+    plt.close(fig)
+    buf.seek(0)
+    image = Image.open(buf).convert('RGB')
+    buf.close()
+    return image

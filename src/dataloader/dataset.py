@@ -24,12 +24,6 @@ Author : Florian Scalvini
 import torch
 import torchio as tio
 from torchio import transforms
-from typing import TypeAlias
-
-
-SessionRecord: TypeAlias = list[str | float | None]
-SubjectSequence: TypeAlias = list[SessionRecord]
-SequenceManifestData: TypeAlias = list[SubjectSequence]
 
 
 def _merge_first_two_labels(labels: torch.Tensor) -> torch.Tensor:
@@ -57,43 +51,20 @@ class SpatioTemporalDataset(torch.utils.data.Dataset):
         *seg_path* may be ``None`` if no segmentation is available.
     transform : transforms.Transform or None
         Spatial transform applied to each image volume independently.
-    augmentation : bool or transforms.Transform or None
-        True enables shared rotation (+/-10 degrees), isotropic scaling
-        (0.9-1.1), or both, and independent blur/noise for each session. False or None
-        disables augmentation. A custom transform is applied to the sequence.
     merge_labels_0_1 : bool
         Merge labels 0 and 1 and shift higher labels down by one.
     """
 
     def __init__(
         self,
-        data: SequenceManifestData,
+        data: list,
         transform: transforms.Transform | None = None,
-        augmentation: bool | transforms.Transform | None = False,
         merge_labels_0_1: bool = False,
     ) -> None:
-        """Prepare subject sequences and optional shared/intensity augmentation."""
         super().__init__()
         self.transform = transform
-        self.intensity_augmentation = None
-        if augmentation is True:
-            self.augmentation = tio.Compose([
-                tio.OneOf([
-                    # RandomAffine uses physical axes; Z is superior-inferior.
-                    tio.RandomAffine(scales=0, degrees=10),
-                    tio.RandomAffine(scales=(0.9, 1.1), degrees=0, isotropic=True),
-                    tio.RandomAffine(scales=(0.9, 1.1), degrees=10, isotropic=True),
-                ]),
-            ])
-            self.intensity_augmentation = tio.Compose([
-                tio.RandomBlur(std=(0, 1)),
-                # Inputs are normally rescaled to [0, 1] by the data module.
-                tio.RandomNoise(mean=0, std=(0, 0.05)),
-            ])
-        else:
-            self.augmentation = None if augmentation is False else augmentation
         self.merge_labels_0_1 = merge_labels_0_1
-        self.data: SequenceManifestData = []
+        self.data: list = []
         for i in range(len(data)):
             if len(data[i]) >= 2:
                 self.data.append(sorted(data[i], key=lambda session: session[2]))
@@ -105,8 +76,8 @@ class SpatioTemporalDataset(torch.utils.data.Dataset):
 
     def __getitem__(
         self, idx: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return all sessions for subject *idx* sorted by age.
+    ) -> tuple:
+        """Return all sessions of subject *idx*, sorted by age.
 
         Parameters
         ----------
@@ -118,50 +89,36 @@ class SpatioTemporalDataset(torch.utils.data.Dataset):
         mri_stack_out : torch.Tensor
             Stacked MRI volumes of shape ``(T, 1, X, Y, Z)``.
         seg_stack_out : torch.Tensor
-            Stacked segmentation label maps of shape ``(T, 1, X, Y, Z)``.
+            Stacked segmentation label maps of shape ``(T, 1, X, Y, Z)``,
+            or an empty tensor if no labels are available.
         time_stack_out : torch.Tensor
             Acquisition ages of shape ``(T,)``.
         """
-        mri_stack = []
-        time_stack = []
-        seg_stack = []
         data = self.data[idx]
-        has_all_labels = all(session[1] is not None for session in data)
-        sequence_images = {}
-        for i in range(len(data)):
-            subject_images = {'image': tio.ScalarImage(data[i][0])}
-            if has_all_labels:
-                subject_images['label'] = tio.LabelMap(data[i][1])
-            session = tio.Subject(subject_images)
+        sessions = []
+        for s in data:
+            fields = {"image": tio.ScalarImage(s[0])}
+            if s[1] is not None:                           # image-only datasets have no label
+                fields["label"] = tio.LabelMap(s[1])
+            session = tio.Subject(**fields)
             if self.transform is not None:
                 session = self.transform(session)
-            sequence_images[f'image_{i}'] = session.image
-            if has_all_labels:
-                sequence_images[f'label_{i}'] = session.label
+            sessions.append(session)
 
-        # One call shares spatial parameters across all images and label maps.
-        sequence = tio.Subject(sequence_images)
-        if self.augmentation is not None:
-            sequence.check_consistent_space()
-            sequence = self.augmentation(sequence)
-        for i in range(len(data)):
-            image = sequence[f'image_{i}']
-            if self.intensity_augmentation is not None:
-                # Separate calls draw fresh blur/noise parameters per time point.
-                image = self.intensity_augmentation(tio.Subject(image=image)).image
-            mri_stack.append(image.data)
-            if has_all_labels:
-                labels = sequence[f'label_{i}'].data
+        mri_stack, seg_stack, time_stack = [], [], []
+        for t, session in enumerate(sessions):
+            mri_stack.append(session.image.data)
+            if "label" in session:
+                labels = session.label.data
                 if self.merge_labels_0_1:
                     labels = _merge_first_two_labels(labels)
                 seg_stack.append(labels)
-            time_stack.append(data[i][2])
+            time_stack.append(data[t][2])
 
-        # ── 5. stack ──────────────────────────────────────────────────
+        # ── stack ──────────────────────────────────────────────────
         mri_stack_out = torch.stack(mri_stack, dim=0)  # (T_total, 1, X, Y, Z)
-        seg_stack_out = (
-            torch.stack(seg_stack, dim=0) if seg_stack else torch.empty(0)
-        )
+        # empty tensor when the dataset has no segmentation (image-only training)
+        seg_stack_out = torch.stack(seg_stack, dim=0) if len(seg_stack) == len(data) else torch.empty(0)
         time_stack_out = torch.tensor(time_stack, dtype=torch.float)  # (T_total,)
 
         return mri_stack_out, seg_stack_out, time_stack_out
@@ -196,13 +153,12 @@ class SpatioTemporalDatasetValidation(torch.utils.data.Dataset):
 
     def __init__(
         self,
-        data: SequenceManifestData,
+        data: list,
         transform: transforms.Transform | None = None,
         transform_seg: transforms.Transform | None = None,
         reverse_transform: transforms.Transform | None = None,
         merge_labels_0_1: bool = False,
     ) -> None:
-        """Prepare ordered, unaugmented sequences for validation or inference."""
         super().__init__()
         self.transform = transform
         self.transform_seg = transform_seg
@@ -237,15 +193,15 @@ class SpatioTemporalDatasetValidation(torch.utils.data.Dataset):
             fields, preserving the original affine for NIfTI export.
         """
         data = self.data[idx_subject]
-        subject_images = {'image': tio.ScalarImage(data[idx_session][0])}
-        if data[idx_session][1] is not None:
-            subject_images['label'] = tio.LabelMap(data[idx_session][1])
-        session = tio.Subject(subject_images)
+        session = tio.Subject(
+            image=tio.ScalarImage(data[idx_session][0]),
+            label=tio.LabelMap(data[idx_session][1]) if data[idx_session][1] is not None else None,
+        )
         return session
 
     def __getitem__(
         self, idx: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple:
         """Return all sessions for subject *idx* as stacked tensors.
 
         Parameters
@@ -267,17 +223,17 @@ class SpatioTemporalDatasetValidation(torch.utils.data.Dataset):
         seg_stack = []
         time_stack = []
         data = self.data[idx]
-        has_all_labels = all(session[1] is not None for session in data)
         for i in range(len(data)):
-            subject_images = {'image': tio.ScalarImage(data[i][0])}
-            if has_all_labels:
-                subject_images['label'] = tio.LabelMap(data[i][1])
-            session = tio.Subject(subject_images)
+            session = tio.Subject(
+                image=tio.ScalarImage(data[i][0]),
+                label=tio.LabelMap(data[i][1]) if data[i][1] is not None else None,
+
+            )
             if self.transform is not None:
                 session = self.transform(session)
 
             mri_stack.append(session.image.data)
-            if has_all_labels:
+            if session.label is not None:
                 labels = session.label.data
                 if self.merge_labels_0_1:
                     labels = _merge_first_two_labels(labels)

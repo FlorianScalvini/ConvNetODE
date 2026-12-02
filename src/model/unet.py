@@ -6,10 +6,12 @@ Architecture overview
 The module provides a modular encoder–decoder U-Net adapted for 3-D medical
 image volumes.  Two design elements differentiate it from the vanilla U-Net:
 
-* **FiLM temporal modulation** — every encoder and decoder block optionally
-  accepts a time-embedding vector and applies Feature-wise Linear Modulation.  
-  This allows the network to condition its feature responses on an arbitrary 
-  continuous time variable without architectural changes.
+* **Scale-shift (ADM-style) temporal modulation** — every encoder and decoder
+  block optionally accepts a time-embedding vector, projects it with
+  ``SiLU -> Linear`` (zero-initialised) to per-channel ``(γ, β)`` and applies
+  ``norm(h) * (1 + γ) + β`` between the InstanceNorm and the SiLU of its last
+  layer (Dhariwal & Nichol 2021, "use_scale_shift_norm"). Modulating after
+  the activation would be undone by the next layer's InstanceNorm.
 
 * **Sinusoidal time encoding** — the raw time value is encoded outside this
   module (see :mod:`model.time_encoding`) before being passed to the blocks,
@@ -49,7 +51,11 @@ Author : Florian Scalvini
 """
 
 # --- Third-party ---
+import contextlib
+
 import torch
+import torch.utils.checkpoint
+from torch.nn.utils.parametrizations import _SpectralNorm
 import torch.nn.functional as F  # noqa: F401
 from torch import nn
 from collections.abc import Sequence
@@ -82,7 +88,6 @@ class Unet(nn.Module):
         out_channels: int,
         t_dim: int | None = None,
     ) -> None:
-        """Create matching encoder and decoder arms for the requested channels."""
         super().__init__()
         self.encoder = EncoderUnet(in_channels, channels, t_dim)
         self.decoder = DecoderUnet(channels, out_channels, t_dim)
@@ -139,7 +144,6 @@ class EncoderUnet(nn.Module):
         channels: Sequence[int],
         t_dim: int | None = None,
     ) -> None:
-        """Create strided encoder blocks for each feature-pyramid level."""
         super().__init__()
         ch = [in_channels] + list(channels)
         self.encoder = nn.ModuleList([
@@ -206,7 +210,6 @@ class DecoderUnet(nn.Module):
         out_channels: int,
         t_dim: int | None = None,
     ) -> None:
-        """Create upsampling blocks and the final output-channel projection."""
         super().__init__()
         ch = list(channels)
         self.decoder = nn.ModuleList([
@@ -246,6 +249,35 @@ class DecoderUnet(nn.Module):
 # ──────────────────────────────────────────────────────────────────────────────
 #  Building blocks
 # ──────────────────────────────────────────────────────────────────────────────
+
+def maybe_checkpoint(module: nn.Module, fn, *args):
+    """Run ``fn(*args)``, with activation checkpointing if ``module.grad_checkpoint``.
+
+    Memory only, same math: in training the block keeps just its inputs for
+    backward and recomputes its Conv/IN/act activations (~30% more compute).
+    Enabled by ``train.py --grad_checkpoint``.
+    """
+    if getattr(module, "grad_checkpoint", False) and module.training and torch.is_grad_enabled():
+        return torch.utils.checkpoint.checkpoint(
+            fn, *args, use_reentrant=False,
+            context_fn=lambda: (contextlib.nullcontext(), _frozen_spectral_norm(module)),
+        )
+    return fn(*args)
+
+
+@contextlib.contextmanager
+def _frozen_spectral_norm(module: nn.Module):
+    """During the backward recomputation, skip spectral_norm's power iteration
+    so the recomputed weights equal the forward ones (u, v already updated)."""
+    sn = [m for m in module.modules() if isinstance(m, _SpectralNorm) and m.training]
+    for m in sn:
+        m.training = False
+    try:
+        yield
+    finally:
+        for m in sn:
+            m.training = True
+
 
 class UnetBlock(nn.Module):
     """Single U-Net encoder stage with optional FiLM temporal modulation.
@@ -289,20 +321,20 @@ class UnetBlock(nn.Module):
         padding: int = 1,
         bias: bool = False,
     ) -> None:
-        """Build two convolutional layers with optional time-conditioned FiLM."""
         super().__init__()
         self.cvbact_1 = Conv3dReLU(in_channels, mid_channels, kernel_size, padding=padding, stride=stride)
         self.cvbact_2 = Conv3dReLU(mid_channels, out_channels, kernel_size, padding=padding, stride=1)
         self.spatial_dims = 3
         if t_dim is not None:
-            self.time_mlp = nn.Linear(t_dim, out_channels * 2, bias=True)
-            nn.init.zeros_(self.time_mlp.weight)
-            nn.init.zeros_(self.time_mlp.bias)
+            self.time_mlp = time_projection(t_dim, out_channels)
             self.temporal_modulation = True
         else:
             self.temporal_modulation = False
 
     def forward(self, x: torch.Tensor, t: torch.Tensor | None = None) -> torch.Tensor:
+        return maybe_checkpoint(self, self._forward, x, t)
+
+    def _forward(self, x: torch.Tensor, t: torch.Tensor | None = None) -> torch.Tensor:
         """Apply the block to *x* with optional temporal modulation.
 
         Parameters
@@ -318,15 +350,12 @@ class UnetBlock(nn.Module):
             Output feature map ``(B, out_channels, D, H, W)``.
         """
         out = self.cvbact_1(x)
-        out = self.cvbact_2(out)
-        if self.temporal_modulation:
-            t_embed = self.time_mlp(t)
-            spatial_shape = [1] * self.spatial_dims
-            gamma, beta = t_embed.chunk(2, dim=-1)
-            gamma = gamma.view(*gamma.shape, *spatial_shape)
-            beta = beta.view(*beta.shape, *spatial_shape)
-            out = out * (1.0 + gamma) + beta
-        return out
+        film = (
+            scale_shift(self.time_mlp, t, self.spatial_dims)
+            if self.temporal_modulation else None
+        )
+        # Conv -> InstanceNorm -> (1 + gamma), beta -> SiLU  (ADM scale-shift norm)
+        return self.cvbact_2(out, film)
 
 
 class UnetUpBlock(nn.Module):
@@ -359,7 +388,6 @@ class UnetUpBlock(nn.Module):
         kernel_size: Sequence[int] | int,
         t_dim: int | None,
     ) -> None:
-        """Build an upsampling block that fuses decoder and skip features."""
         super().__init__()
         padding = kernel_size // 2 if isinstance(kernel_size, int) else [k // 2 for k in kernel_size]
         self.upsample = nn.Sequential(
@@ -369,14 +397,20 @@ class UnetUpBlock(nn.Module):
         self.conv_block = Conv3dReLU(out_channels * 2, out_channels, kernel_size=1)
         self.spatial_dims = 3
         if t_dim is not None:
-            self.time_mlp = nn.Linear(t_dim, out_channels * 2, bias=True)
-            nn.init.zeros_(self.time_mlp.weight)
-            nn.init.zeros_(self.time_mlp.bias)
+            self.time_mlp = time_projection(t_dim, out_channels)
             self.temporal_modulation = True
         else:
             self.temporal_modulation = False
 
     def forward(
+        self,
+        x: torch.Tensor,
+        x_skip: torch.Tensor,
+        t: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return maybe_checkpoint(self, self._forward, x, x_skip, t)
+
+    def _forward(
         self,
         x: torch.Tensor,
         x_skip: torch.Tensor,
@@ -402,15 +436,34 @@ class UnetUpBlock(nn.Module):
         """
         out = self.upsample(x)
         out = torch.cat((out, x_skip), dim=1)
-        out = self.conv_block(out)
-        if self.temporal_modulation:
-            t_embed = self.time_mlp(t)
-            spatial_shape = [1] * self.spatial_dims
-            gamma, beta = t_embed.chunk(2, dim=-1)
-            gamma = gamma.view(*gamma.shape, *spatial_shape)
-            beta = beta.view(*beta.shape, *spatial_shape)
-            out = out * (1.0 + gamma) + beta
-        return out
+        film = (
+            scale_shift(self.time_mlp, t, self.spatial_dims)
+            if self.temporal_modulation else None
+        )
+        # Conv -> InstanceNorm -> (1 + gamma), beta -> SiLU  (ADM scale-shift norm)
+        return self.conv_block(out, film)
+
+
+def time_projection(t_dim: int, channels: int) -> nn.Sequential:
+    """``SiLU -> Linear`` projecting a time embedding to ``(gamma, beta)``.
+
+    The linear layer is zero-initialised so every block starts as the
+    identity modulation (``gamma = beta = 0``), as in diffusion U-Nets
+    (Dhariwal & Nichol 2021, "use_scale_shift_norm").
+    """
+    linear = nn.Linear(t_dim, channels * 2, bias=True)
+    nn.init.zeros_(linear.weight)
+    nn.init.zeros_(linear.bias)
+    return nn.Sequential(nn.SiLU(), linear)
+
+
+def scale_shift(
+    time_mlp: nn.Module, t: torch.Tensor, spatial_dims: int = 3
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-channel ``(gamma, beta)`` of shape ``(B, C, 1, 1, 1)``."""
+    gamma, beta = time_mlp(t).chunk(2, dim=-1)
+    shape = [1] * spatial_dims
+    return gamma.view(*gamma.shape, *shape), beta.view(*beta.shape, *shape)
 
 
 class Conv3dReLU(nn.Sequential):
@@ -438,19 +491,25 @@ class Conv3dReLU(nn.Sequential):
         padding: int = 0,
         stride: int = 1,
     ) -> None:
-        """Create the convolution, instance normalization, and SiLU sequence."""
         super().__init__()
-        self.conv = nn.Conv3d(in_channels, out_channels, kernel_size, stride=stride, padding=padding, bias=False, padding_mode="replicate") # type: ignore
+        self.conv = nn.Conv3d(in_channels, out_channels, kernel_size, stride=stride, padding=padding, bias=False) # type: ignore
         self.nm = nn.InstanceNorm3d(out_channels)
         self.relu = nn.SiLU(inplace=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply convolution, normalisation, and activation.
+    def forward(
+        self,
+        x: torch.Tensor,
+        scale_shift: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Apply convolution, normalisation, optional scale-shift, and activation.
 
         Parameters
         ----------
         x : torch.Tensor
             Input feature map ``(B, in_channels, D, H, W)``.
+        scale_shift : tuple of torch.Tensor or None
+            ``(gamma, beta)`` of shape ``(B, out_channels, 1, 1, 1)``, applied
+            as ``norm(conv(x)) * (1 + gamma) + beta`` before the SiLU.
 
         Returns
         -------
@@ -459,5 +518,8 @@ class Conv3dReLU(nn.Sequential):
         """
         out = self.conv(x)
         out = self.nm(out)
+        if scale_shift is not None:
+            gamma, beta = scale_shift
+            out = out * (1.0 + gamma) + beta
         out = self.relu(out)
         return out

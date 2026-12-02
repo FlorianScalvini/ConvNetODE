@@ -1,9 +1,10 @@
-"""Image-quality metrics for registration.
+"""Segmentation metrics for binary 2-D and 3-D masks."""
 
-Author : Florian Scalvini
-"""
+try:
+    from .cldice import cldice
+except ImportError:          # cldice needs metrics/_surface.py, absent from this code base
+    cldice = None
 
-# --- Local ---
-from .psnr import PSNR
-
-__all__ = ["PSNR"]
+__all__ = [
+    "cldice",
+]

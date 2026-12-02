@@ -1,0 +1,17 @@
+name: 'babofet_fabienne'
+root_dir: /home/florian/Documents/Dataset/Babofet/fabienne
+train_json: data.json
+val_json: data.json
+label_metadata: labels_metadata.json
+gi_normalized: gi.csv
+t0: 91
+tn: 154
+num_classes: 4
+merge_labels_0_1: true
+# False for legacy 0..4 exports; set true for predictions already merged to 0..3.
+prediction_labels_merged: false
+date_format: null
+csize: [ 192, 224, 128 ]
+rsize: [ 192, 224, 128 ]
+use_absolute_age: false
+use_augmentation: false

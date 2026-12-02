@@ -1,12 +1,16 @@
 name: 'ADNI'
-root_dir: /media/florian/SamsungDisk/Postdoc/Datasets/ADNI
+root_dir: /run/media/florian/SamsungDisk/Postdoc/Datasets/ADNI
 train_json: data_train.json
 val_json: data_val.json
 gi_normalized: null
+# Time measured from each subject's first scan: 1 unit = 4 years after baseline.
+relative_age: true
 t0: 0
-tn: 0
+tn: 4
 date_format: null
-csize: [ 192, 224, 224 ]
-rsize: [ 192, 224, 224 ]
+# Half-size test: centre crop of the original 192×224×224 grid in every
+# dimension, no resampling. Outputs are padded back to the original grid.
+csize: [ 128, 192, 176  ]
+rsize: [ 96, 112, 112 ]
 
 

@@ -2,7 +2,7 @@
 PyTorch Lightning data module for spatio-temporal longitudinal brain MRI.
 
 Reads train and validation subject lists from JSON manifests, normalises
-acquisition ages using ``(age - t0) / (tn - t0)``, sorts
+acquisition ages to the ``[0, 1]`` interval defined by ``[t0, tn]``, sorts
 sessions chronologically, and exposes standard Lightning DataLoader hooks.
 
 JSON manifest format
@@ -32,15 +32,15 @@ Author : Florian Scalvini
 
 # --- Standard library ---
 import os
+import glob
 import json
 import random
-from collections.abc import Sequence
-from typing import Any, TypeVar
 
 # --- Third-party ---
 import torch
-import pytorch_lightning as pl
+import pandas as pd
 import torchio as tio
+import pytorch_lightning as pl
 
 # --- Local ---
 from dataloader.dataset import SpatioTemporalDatasetValidation, SpatioTemporalDataset
@@ -50,14 +50,11 @@ from dataloader.dataset import SpatioTemporalDatasetValidation, SpatioTemporalDa
 #  Utilities
 # ──────────────────────────────────────────────────────────────────────────────
 
-ItemT = TypeVar("ItemT")
-
-
 def split_and_shuffled(
-    lst: list[ItemT],
+    lst: list,
     ratio: float,
     seed: int | None = None,
-) -> tuple[list[ItemT], list[ItemT]]:
+) -> tuple[list, list]:
     """Randomly split *lst* into two parts according to *ratio*.
 
     Parameters
@@ -88,33 +85,6 @@ def split_and_shuffled(
 #  Data module
 # ──────────────────────────────────────────────────────────────────────────────
 
-class EnsureTrainingShape(tio.Transform):
-    """Avoid spatial transforms for volumes already prepared at the crop/resize shape."""
-
-    def __init__(self, crop: Sequence[int], size: Sequence[int]) -> None:
-        """Configure the crop-and-resize operation used by the data module."""
-        super().__init__(copy=False)
-        self.crop = tuple(crop)
-        self.size = tuple(size)
-        self.spatial_transform = tio.Compose([
-            tio.CropOrPad(crop),
-            tio.Resize(size),
-        ])
-
-    @property
-    def target_shape(self) -> tuple[int, int, int]:
-        """Expose the crop shape used by validation to restore original space."""
-        return self.crop
-
-    def apply_transform(self, subject: tio.Subject) -> tio.Subject:
-        """Apply spatial preprocessing unless the subject is already model-sized."""
-        if self.crop == self.size and all(
-            image.spatial_shape == self.size for image in subject.get_images(intensity_only=False)
-        ):
-            return subject
-        return self.spatial_transform(subject)
-
-
 class SpatioTemporalSequenceDatamoduleJSON(pl.LightningDataModule):
     """Lightning data module for longitudinal brain MRI sequences.
 
@@ -140,19 +110,15 @@ class SpatioTemporalSequenceDatamoduleJSON(pl.LightningDataModule):
     num_workers : int
         Number of DataLoader worker processes.
     t0 : float
-        Age at the start of the developmental window; maps to zero.
+        Age at the start of the developmental window — maps to ``0``.
     tn : float
-        Age at the end of the developmental window; maps to one.
+        Age at the end of the developmental window — maps to ``1``.
     size : tuple of int
         Target spatial dimensions ``(D, H, W)`` after resizing.
     crop : tuple of int
         Crop/pad target ``(D, H, W)`` applied before resizing.
     merge_labels_0_1 : bool
         Merge labels 0 and 1 and shift higher labels down by one.
-    use_augmentation : bool
-        Apply one shared spatial augmentation to each training sequence:
-        left-right flip (50%), rotation up to 5 degrees, scaling up to 3%,
-        and translation up to 2 mm. Validation and testing are unaugmented.
     """
 
     def __init__(
@@ -165,16 +131,11 @@ class SpatioTemporalSequenceDatamoduleJSON(pl.LightningDataModule):
         num_workers: int = 4,
         t0: float = 0,
         tn: float = 1,
-        size: Sequence[int] = (192, 224, 192),
-        crop: Sequence[int] = (50, 50, 50),
+        size: tuple[int, int, int] = (192, 224, 192),
+        crop: tuple[int, int, int] = (50, 50, 50),
         merge_labels_0_1: bool = False,
-        use_augmentation: bool = False,
-        augmentation: bool | tio.Transform | None = False,
     ) -> None:
-        """Load JSON manifests and prepare the shared training/validation transforms."""
         super().__init__()
-        if not tn > t0:
-            raise ValueError("age normalisation requires tn > t0")
         self.root_dir = root_dir
         if batch_size != 1:
             raise ValueError(
@@ -189,25 +150,14 @@ class SpatioTemporalSequenceDatamoduleJSON(pl.LightningDataModule):
         self.size = size
         self.crop = crop
         self.merge_labels_0_1 = merge_labels_0_1
-        self.use_augmentation = False
-        self.augmentation = augmentation
-        if use_augmentation:
-            self.augmentation = tio.Compose([
-                tio.RandomFlip(axes=("LR",), flip_probability=0.5),
-                tio.RandomAffine(
-                    scales=(0.97, 1.03),
-                    degrees=5,
-                    translation=2,
-                    image_interpolation="linear",
-                    label_interpolation="nearest",
-                    default_pad_value=0,
-                ),
-            ])
         self.transform = tio.transforms.Compose([
-            EnsureTrainingShape(crop, size)
+            tio.transforms.CropOrPad(crop),
+            tio.transforms.Resize(size),
+            tio.transforms.RescaleIntensity(out_min_max=(0, 1), percentiles=(0.05, 99.5)),
         ])
         self.transform_seg = tio.transforms.Compose([
-            EnsureTrainingShape(crop, size),
+            tio.transforms.CropOrPad(crop),
+            tio.transforms.Resize(size),
         ])
         self.data_train: list = []
         self.data_val: list = []
@@ -219,17 +169,17 @@ class SpatioTemporalSequenceDatamoduleJSON(pl.LightningDataModule):
         for i in range(len(data['subjects'])):
             subject = []
             for j in range(len(data['subjects'][i]['sessions'])):
-                segmentation = data['subjects'][i]['sessions'][j].get('segmentation')
                 session = [
                     root_dir + data['subjects'][i]['sessions'][j]['image'],
-                    root_dir + segmentation if segmentation else None,
+                    (root_dir + data['subjects'][i]['sessions'][j]['segmentation']
+                     if data['subjects'][i]['sessions'][j].get('segmentation') else None),   # image-only datasets
                     data['subjects'][i]['sessions'][j]['age'],
                 ]
                 subject.append(session)
 
             subject.sort(key=lambda session: session[2])
-            for session in subject:
-                session[2] = (session[2] - t0) / (tn - t0)
+            for j in range(len(subject)):
+                subject[j][2] = (subject[j][2] - t0) / (tn - t0)
             if len(subject) >= 2:
                 self.data_train.append(subject)
 
@@ -239,17 +189,17 @@ class SpatioTemporalSequenceDatamoduleJSON(pl.LightningDataModule):
         for i in range(len(data['subjects'])):
             subject = []
             for j in range(len(data['subjects'][i]['sessions'])):
-                segmentation = data['subjects'][i]['sessions'][j].get('segmentation')
                 session = [
                     root_dir + data['subjects'][i]['sessions'][j]['image'],
-                    root_dir + segmentation if segmentation else None,
+                    (root_dir + data['subjects'][i]['sessions'][j]['segmentation']
+                     if data['subjects'][i]['sessions'][j].get('segmentation') else None),   # image-only datasets
                     data['subjects'][i]['sessions'][j]['age'],
                 ]
                 subject.append(session)
 
             subject.sort(key=lambda session: session[2])
-            for session in subject:
-                session[2] = (session[2] - t0) / (tn - t0)
+            for j in range(len(subject)):
+                subject[j][2] = (subject[j][2] - t0) / (tn - t0)
             if len(subject) >= 2:
                 self.data_val.append(subject)
 
@@ -258,7 +208,7 @@ class SpatioTemporalSequenceDatamoduleJSON(pl.LightningDataModule):
         if not self.data_val:
             raise ValueError("the validation manifest contains no sequence with at least 2 sessions")
 
-    def _loader_kwargs(self, *, shuffle: bool, pin_memory: bool) -> dict[str, Any]:
+    def _loader_kwargs(self, *, shuffle: bool, pin_memory: bool) -> dict:
         """Build DataLoader options shared by arbitrary numbers of sequences."""
         options = {
             "batch_size": 1,
@@ -277,7 +227,6 @@ class SpatioTemporalSequenceDatamoduleJSON(pl.LightningDataModule):
         dataset = SpatioTemporalDataset(
             self.data_train,
             self.transform,
-            augmentation=self.augmentation,
             merge_labels_0_1=self.merge_labels_0_1,
         )
         return torch.utils.data.DataLoader(

@@ -9,9 +9,9 @@ implement a continuous-time deformable registration pipeline:
 1. **VelocityNet** – a time-conditioned 3-D U-Net that takes the
    concatenation of the source image, the currently warped image, and the
    target image as input and predicts a dense 3-D velocity field ``v(t)``.
-   Temporal context (current integration time *t*, start age *tA*, end age
-   *tB*) is encoded with sinusoidal embeddings and injected into every
-   encoder / decoder block through a shared time MLP.
+   Temporal context (relative time ``(t - tA) / (tB - tA)`` and duration
+   ``tB - tA``) is fed as raw scalars to a shared time MLP whose output
+   modulates every encoder / decoder block.
 
 2. **ODEFunction** – wraps :class:`VelocityNet` as the right-hand side
    ``f(t, φ_t)`` of the neural ODE ``dφ/dt = v(t, φ_t)``.  At each
@@ -27,12 +27,10 @@ implement a continuous-time deformable registration pipeline:
 
 Coordinate convention
 ---------------------
-Images use shape ``(B, C, D, H, W)``. Deformation grids and velocity fields
-use ``(B, 3, D, H, W)``. ``phi_t`` is an absolute sampling grid in normalized
-``[-1, 1]`` coordinates, with its three channels ordered for
-``grid_sample``. Voxel displacement fields are relative to the identity grid
-and use spatial component order ``(D, H, W)``. The identity grid is produced
-by :func:`utils.registration.generate_grid3d_tensor`.
+All grids and displacement fields follow the shape ``(B, 3, D, H, W)``.
+The identity grid passed as *grid* to :class:`LongitudinalODERegistration`
+must be in normalised ``[-1, 1]`` coordinates (as produced by
+:func:`utils.registration.generate_grid3d_tensor`).
 
 Author : Florian Scalvini
 """
@@ -46,9 +44,9 @@ from torchdiffeq import odeint_adjoint as odeint
 
 # --- Local ---
 import utils.registration as registration
-from losses.losses import NonDetJacobianPenalty
-from .unet import EncoderUnet, UnetUpBlock
-from .time_encoding import SinusoidalPositionEmbeddings
+import utils.losses as losses
+from utils.utils import *
+from .unet import EncoderUnet, UnetUpBlock, maybe_checkpoint
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -66,30 +64,37 @@ class LongitudinalODERegistration(nn.Module):
     Parameters
     ----------
     shape : list of int
-        Spatial dimensions ``[D, H, W]`` of the input volumes.
+        Spatial dimensions ``[H, W, D]`` of the input volumes.
     step_time : float
         Fixed step size passed to the RK4 ODE solver.  Smaller values
         increase accuracy at the cost of more :class:`VelocityNet` forward
         passes per training step.
     """
 
+    def _step_size(self) -> float:
+        """RK4 step: fixed in eval, uniformly jittered in training if step_jitter > 0."""
+        if self.training and self.step_jitter > 0:
+            u = float(torch.empty(()).uniform_(-self.step_jitter, self.step_jitter))
+            return self.step_time * (1.0 + u)
+        return self.step_time
+
     def __init__(self, shape: list[int] = [192, 224, 192], step_time: float = 0.05) -> None:
-        """Build the velocity network and configure its fixed RK4 step size."""
         super().__init__()
         self.velocity_net = VelocityNet(shape=shape)
+        # Output layer: start from v ≈ 0 (φ = identity), VoxelMorph-style.
+        # Excluded from spectral_norm, which would divide a ~0 weight by σ ≈ 0.
         output_layer = self.velocity_net.reg_head[-1]
-        if not isinstance(output_layer, nn.Conv3d):
-            raise TypeError("VelocityNet.reg_head must end with a Conv3d layer")
-        # Start the ODE close to the identity: a large random initial velocity
-        # can create folded deformations before the model has learned anything.
-        nn.init.normal_(output_layer.weight, mean=0.0, std=1e-3)
-        if output_layer.bias is not None:
-            nn.init.zeros_(output_layer.bias)
-        for module in self.velocity_net.modules():
+        assert isinstance(output_layer, nn.Conv3d)
+        nn.init.normal_(output_layer.weight, mean=0.0, std=1e-5)
+        nn.init.zeros_(output_layer.bias)
+        for module in list(self.velocity_net.modules()):
             if isinstance(module, nn.Conv3d) and module is not output_layer:
                 spectral_norm(module, n_power_iterations=1)
-        self.jacobian_loss = NonDetJacobianPenalty(temperature=0.02)
+        self.jacobian_loss = losses.NonDetJacobianPenalty()
         self.step_time = step_time
+        # Training only: relative half-width of a random RK4 step (0 = fixed grid).
+        # Prevents the network from fitting the fixed node / stage positions.
+        self.step_jitter = 0.0
 
     def forward(
         self,
@@ -105,9 +110,9 @@ class LongitudinalODERegistration(nn.Module):
         Parameters
         ----------
         imageA : torch.Tensor
-            Source (baseline) image of shape ``(B, 1, D, H, W)``.
+            Source (baseline) image of shape ``(B, 1, H, W, D)``.
         imageB : torch.Tensor
-            Target (follow-up) image of shape ``(B, 1, D, H, W)``.
+            Target (follow-up) image of shape ``(B, 1, H, W, D)``.
         ages : torch.Tensor
             Sorted integration times of shape ``(N,)``.  ``ages[0]`` is the
             starting age *t₀* and ``ages[-1]`` is the final age.
@@ -124,11 +129,8 @@ class LongitudinalODERegistration(nn.Module):
             Deformation field at each integration time, shape
             ``(N, B, 3, D, H, W)``.
         loss_reg : torch.Tensor
-            Cumulative velocity regularisation loss at each requested time,
-            with shape ``(N,)``.
-        loss_jac : torch.Tensor
-            Cumulative Jacobian regularisation loss at each requested time,
-            with shape ``(N,)``.
+            Cumulative regularisation loss accumulated up to the final
+            time step (scalar).
         """
         ode_func = ODEFunction(
             self.velocity_net,
@@ -147,10 +149,10 @@ class LongitudinalODERegistration(nn.Module):
                 grid,
                 zero,
                 zero.clone(),
-            ),  # initial state: (phi=Id, loss_reg = 0, loss_jac = 0)
+            ),  # initial state: (phi₀, loss_reg₀, loss_jac₀)
             ages,
             method="rk4",
-            options={"step_size": self.step_time},
+            options={"step_size": self._step_size()},
         )
         return phi_traj, loss_reg_traj[-1], loss_jac_traj[-1]
 
@@ -160,31 +162,25 @@ class LongitudinalODERegistration(nn.Module):
 # ──────────────────────────────────────────────────────────────────────────────
 
 class ODEFunction(nn.Module):
-    """Right-hand side of the neural ODE and regularization integrals.
+    """Right-hand side of the neural ODE: ``f(t, φ_t) = v(t, φ_t)``.
 
-    The state is ``(phi_t, loss_reg_acc, loss_jac_acc)``. The first item is
-    the evolving absolute deformation map; the other two are scalar
-    accumulated velocity and Jacobian penalties.
+    Wraps :class:`VelocityNet` and accumulates a scalar velocity
+    regularisation loss along the ODE trajectory so it can be returned
+    as part of the state vector and differentiated through by
+    ``odeint_adjoint``.
 
     Parameters
     ----------
     vnet : nn.Module
-        Velocity network that predicts a field from time and the source,
-        warped-source, and target images. The field is sampled at ``phi_t``.
+        Velocity network used to predict ``v(t, φ_t)``.
     imageA : torch.Tensor
-        Source image ``(B, 1, D, H, W)``, kept constant during integration.
+        Source image ``(B, 1, H, W, D)``, kept constant during integration.
     imageB : torch.Tensor
-        Target image ``(B, 1, D, H, W)``, kept constant during integration.
+        Target image ``(B, 1, H, W, D)``, kept constant during integration.
     ageA : torch.Tensor
         Scalar tensor — age at the start of the integration interval.
     ageB : torch.Tensor
         Scalar tensor — age at the end of the integration interval.
-    identity_grid : torch.Tensor
-        Normalized identity map with shape ``(B, 3, D, H, W)``.
-    loss_jac : nn.Module
-        Jacobian penalty applied to the voxel-space displacement ``phi_t - id``.
-    loss_v : nn.Module
-        Velocity regularizer applied to the predicted velocity field.
     loss_v : nn.Module
         Velocity regularisation loss module (e.g. diffusion or bending
         energy) evaluated at each ODE step.
@@ -201,7 +197,6 @@ class ODEFunction(nn.Module):
         loss_jac: nn.Module,
         loss_v: nn.Module = monai.losses.DiffusionLoss(normalize=True), # type: ignore
     ) -> None:
-        """Bind the velocity model, sequence context, and accumulated loss terms."""
         super().__init__()
         self.vnet = vnet
         self.imageA = imageA
@@ -224,32 +219,29 @@ class ODEFunction(nn.Module):
         t : torch.Tensor
             Current integration time (scalar tensor).
         state : tuple of torch.Tensor
-            ``(phi_t, loss_reg_acc, loss_jac_acc)``. ``phi_t`` is an absolute
-            normalized grid of shape ``(B, 3, D, H, W)``; both accumulated
-            losses are scalar tensors.
+            ``(phi_t, loss_reg_acc)`` — current deformation field of shape
+            ``(B, 3, D, H, W)`` and the scalar accumulated regularisation
+            loss.
 
         Returns
         -------
         dphi : torch.Tensor
-            Velocity sampled at ``phi_t`` coordinates, with shape
-            ``(B, 3, D, H, W)`` in normalized-grid coordinates per unit time.
-        d_loss_reg : torch.Tensor
-            Scalar velocity-regularisation rate integrated as the second
-            state component.
-        d_loss_jac : torch.Tensor
-            Scalar Jacobian-penalty rate integrated as the third state
-            component.
+            Velocity sampled at the current deformation coordinates,
+            ``v(t, φ_t(x))``, with shape ``(B, 3, D, H, W)``.
+        loss_v : torch.Tensor
+            Velocity regularisation loss at the current step (scalar),
+            accumulated into the state for later retrieval.
         """
         phi_t = state[0]
-        image_t = registration.warp_with_phi(self.imageA, phi_t)
-        v = self.vnet(t, image_t, self.imageA, self.imageB, self.ageA, self.ageB)
+        v = self.vnet(t, phi_t, self.imageA, self.imageB, self.ageA, self.ageB)
         dphi = registration.sample_vector_field(v, phi_t)
         loss_v: torch.Tensor = self.loss_v(v)
         displacement_voxel = registration.phi_to_displacement_voxel(
             phi_t, self.identity_grid
         )
         loss_jac: torch.Tensor = self.loss_jac(displacement_voxel)
-        return dphi, loss_v, loss_jac
+        direction = torch.sign(self.ageB - self.ageA)
+        return dphi, loss_v * direction, loss_jac * direction
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -264,10 +256,9 @@ class VelocityNet(nn.Module):
     *imageB* — into a 3-channel input and processes it through a symmetric
     encoder–decoder with skip connections.
 
-    Temporal information is encoded by mapping the tuple
-    ``(t_normalised, tA, tB)`` through sinusoidal position embeddings and
-    a 3-layer SiLU MLP, producing a time embedding vector that is injected
-    into every encoder and decoder block via feature-wise modulation.
+    Temporal information is encoded by mapping the raw scalars
+    ``(t_rel, duration, age_A)`` through a 3-layer SiLU MLP, producing a time embedding vector that is
+    injected into every encoder and decoder block via feature-wise modulation (FiLM).
 
     Parameters
     ----------
@@ -277,8 +268,6 @@ class VelocityNet(nn.Module):
         Spatial dimensions ``[H, W, D]`` of the input volumes.
     t_dim : int
         Dimensionality of the time embedding fed to the U-Net blocks.
-    t_dim_enc : int
-        Dimensionality of the raw sinusoidal time encoding before the MLP.
     """
 
     def __init__(
@@ -286,12 +275,9 @@ class VelocityNet(nn.Module):
         reg_head_chan: int = 16,
         shape: list[int] = [192, 224, 192],
         t_dim: int = 48,
-        t_dim_enc: int = 16,
     ) -> None:
-        """Build the time-conditioned U-Net and its three-channel velocity head."""
         super().__init__()
         self.shape = shape
-        self.t_dim_enc = t_dim_enc
         self.t_dim = t_dim
         self.encoder = EncoderUnet(
             in_channels=3, channels=[16, 32, 64, 128, 256], t_dim=self.t_dim
@@ -308,40 +294,42 @@ class VelocityNet(nn.Module):
         self.decoder_3 = UnetUpBlock(
             in_channels=32, out_channels=16, kernel_size=3, t_dim=self.t_dim
         )
-        self.temp_enc = SinusoidalPositionEmbeddings(
-            self.t_dim_enc, max_periods=100
-        )
-        # Keep both absolute and interval-relative temporal context. The
-        # relative coordinate identifies the position within a sequence;
-        # the other terms distinguish sequences with different dates/ranges.
+        # Learned time embedding (TimeFlow "lpe"-style): the raw scalars
+        # (t_rel, duration, age_A), all in [0, 1], go straight into the MLP.
+        # age_A = absolute start age on the dataset's global scale (t0 -> 0, tn -> 1), constant over
+        # the integration like duration (context, not a second time variable; t = age_A + t_rel*duration).
+        # Without it two intervals of equal duration (e.g. 8->20 and 63->75 months) get identical
+        # conditioning.
+        # No sinusoidal encoding: with t in [0, 1] and max_periods=100 it was
+        # ~linear anyway, and an MLP keeps v smooth in t (good for the ODE).
         self.time_mlp = nn.Sequential(
-            nn.Linear(5 * self.t_dim_enc, self.t_dim, bias=True),
+            nn.Linear(3, self.t_dim, bias=True),
             nn.SiLU(),
             nn.Linear(self.t_dim, self.t_dim, bias=True),
             nn.SiLU(),
             nn.Linear(self.t_dim, self.t_dim, bias=True),
         )
         self.reg_head = nn.Sequential(
-            nn.Conv3d(
-                reg_head_chan, reg_head_chan, kernel_size=3, padding=1,
-                padding_mode="replicate",
-            ),
+            nn.Conv3d(reg_head_chan, reg_head_chan, kernel_size=3, padding=1),
             nn.SiLU(),
-            nn.Conv3d(
-                reg_head_chan, reg_head_chan, kernel_size=3, padding=1,
-                padding_mode="replicate",
-            ),
+            nn.Conv3d(reg_head_chan, reg_head_chan, kernel_size=3, padding=1),
             nn.SiLU(),
-            nn.Conv3d(
-                reg_head_chan, 3, kernel_size=3, padding=1,
-                padding_mode="replicate", bias=False,
-            ),
+            nn.Conv3d(reg_head_chan, 3, kernel_size=3, padding=1),
         )
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # Checkpoints saved before age_A had a 2-input first time layer: give age_A a ZERO
+        # weight, so the loaded network computes exactly the same function as before.
+        key = prefix + "time_mlp.0.weight"
+        w = state_dict.get(key)
+        if w is not None and w.shape[1] == 2:
+            state_dict[key] = torch.cat([w, w.new_zeros(w.shape[0], 1)], dim=1)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def forward(
         self,
         t: torch.Tensor,
-        image_t: torch.Tensor,
+        phi_t: torch.Tensor,
         image_A: torch.Tensor,
         image_B: torch.Tensor,
         ageA: torch.Tensor,
@@ -349,22 +337,24 @@ class VelocityNet(nn.Module):
     ) -> torch.Tensor:
         """Predict the velocity field at integration time *t*.
 
-        The temporal embedding contains the absolute current time, its
-        position within the interval, both interval endpoints, and interval
-        duration. This lets the network distinguish sequences with different
-        observation times and durations while retaining a relative phase.
+        Three time scalars condition the network:
+        ``t_rel = (t - ageA) / (ageB - ageA)`` (position in the interval, [0, 1], the only
+        one that varies along the integration), and two constants of the sequence (context):
+        ``duration = ageB - ageA`` and ``ageA`` (absolute start age on the dataset's global
+        scale: ages are normalised by the data loader with the config t0 / tn, not per
+        subject), so the network knows where the interval sits in development.
 
         Parameters
         ----------
         t : torch.Tensor
             Current integration time, broadcastable to ``(B,)``.
-        image_t : torch.Tensor
-            Source image warped by the current deformation, shape
-            ``(B, 1, D, H, W)``.
+        phi_t : torch.Tensor
+            Current deformation field of shape ``(B, 3, D, H, W)`` in
+            normalised ``[-1, 1]`` coordinates.
         image_A : torch.Tensor
-            Unwarped source image ``(B, 1, D, H, W)``.
+            Source image ``(B, 1, H, W, D)``.
         image_B : torch.Tensor
-            Target image ``(B, 1, D, H, W)``.
+            Target image ``(B, 1, H, W, D)``.
         ageA : torch.Tensor
             Start age of the integration interval, broadcastable to ``(B,)``.
         ageB : torch.Tensor
@@ -373,11 +363,11 @@ class VelocityNet(nn.Module):
         Returns
         -------
         v : torch.Tensor
-            Predicted velocity field of shape ``(B, 3, D, H, W)`` in
-            normalized-grid coordinates per unit integration time.
+            Predicted velocity field of shape ``(B, 3, D, H, W)``.
         """
-        net_input = torch.cat([image_A, image_t, image_B], dim=1)
-        B: int = image_t.shape[0]
+        warped = registration.warp_with_phi(image_A, phi_t)
+        net_input = torch.cat([image_A, warped, image_B], dim=1)
+        B: int = phi_t.shape[0]
 
         if t.dim() == 0:
             t = t.expand(B)
@@ -386,23 +376,9 @@ class VelocityNet(nn.Module):
         if ageB.dim() == 0:
             ageB = ageB.expand(B)
 
-        duration = ageB - ageA
-        safe_duration = torch.where(
-            duration.abs() < torch.finfo(duration.dtype).eps,
-            torch.ones_like(duration),
-            duration,
-        )
-        t_relative = (t - ageA) / safe_duration
-        t_all: torch.Tensor = torch.cat(
-            [
-                self.temp_enc(t),
-                self.temp_enc(t_relative),
-                self.temp_enc(ageA),
-                self.temp_enc(ageB),
-                self.temp_enc(duration),
-            ],
-            dim=1,
-        )
+        t_rel: torch.Tensor = (t - ageA) / (ageB - ageA + 1e-5)
+        duration: torch.Tensor = ageB - ageA
+        t_all: torch.Tensor = torch.stack([t_rel, duration, ageA], dim=1).float()
         t_all = self.time_mlp(t_all)
 
         feat_maps = self.encoder(net_input, t_all)
@@ -410,5 +386,5 @@ class VelocityNet(nn.Module):
         v = self.decoder_1(v, feat_maps[2], t_all)
         v = self.decoder_2(v, feat_maps[1], t_all)
         v = self.decoder_3(v, feat_maps[0], t_all)
-        v = self.reg_head(v)
+        v = maybe_checkpoint(self, self.reg_head, v)
         return v

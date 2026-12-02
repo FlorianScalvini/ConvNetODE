@@ -35,6 +35,7 @@ import re
 import argparse
 import tempfile
 import sys
+import zlib
 from pathlib import Path
 from collections.abc import Mapping
 from typing import Any
@@ -448,6 +449,9 @@ def compute_evaluation(
     compute_assd: bool = True,
     split: str = "val",
     subject_id: str | None = None,
+    flow_units: str | None = None,
+    out_name: str | None = None,
+    grid_spacing: float = 1.0,
 ) -> None:
     """Run the full evaluation suite and write CSV results and image exports to disk."""
     ratio = 0.9
@@ -482,7 +486,7 @@ def compute_evaluation(
             raise ValueError(f"Labels in {path} exceed evaluation range 0..{num_classes - 1}; check prediction_labels_merged")
         return labels
 
-    name_methods = Path(prediction_dir).resolve().name
+    name_methods = out_name or Path(prediction_dir).resolve().name
     corrections = config.get("evaluation_origin_corrections", {})
     correction = corrections.get(name_methods, corrections.get("default"))
 
@@ -512,8 +516,10 @@ def compute_evaluation(
         results_dir = f"{results_dir}_v{version}"
     os.makedirs(results_dir, exist_ok=True)
     predicted_segmentations = glob.glob(os.path.join(prediction_dir, "parcellations", "*.nii*"))
+    # predict-time exports use structural/, the current training/validation loop writes images/
+    image_dir = "structural" if os.path.isdir(os.path.join(prediction_dir, "structural")) else "images"
     predicted_images = [
-        path for path in glob.glob(os.path.join(prediction_dir, "structural", "*.nii*"))
+        path for path in glob.glob(os.path.join(prediction_dir, image_dir, "*.nii*"))
         if "_model_grid.nii" not in path
     ]
     predicted_flows = glob.glob(os.path.join(prediction_dir, "flows", "*.nii*"))
@@ -523,9 +529,12 @@ def compute_evaluation(
     print("Number of imgs :", len(predicted_images), "--", len(predicted_segmentations), "--", len(predicted_flows))
     # Remove the t0 element if not included in the predictions
     initial_session = ground_truth_sessions[0]
+    # slice_k.png always refers to the k-th session (k = 0 is t0), also when t0 is not predicted (e.g. SyN)
+    slice_offset = 0
 
     if len(predicted_segmentations) == len(ground_truth_sessions) - 1:
         ground_truth_sessions = ground_truth_sessions[1:]
+        slice_offset = 1
     elif len(predicted_segmentations) != len(ground_truth_sessions):
         raise ValueError("Prediction count must match selected subject sessions, optionally excluding t0. Found {} predictions, {} GT sessions".format(len(predicted_segmentations), len(ground_truth_sessions)))
 
@@ -556,9 +565,9 @@ def compute_evaluation(
             img_slice = crop_from_segmentation_mask_with_ratio(img_slice, crop_mask, ratio=ratio)
             pred_slice = crop_from_segmentation_mask_with_ratio(pred_slice, crop_mask, ratio=ratio)
             img_map_normalized_to_uint8(img_slice, rotate=rotate).save(
-                os.path.join(save_path, f"slice_{i}.png"))
+                os.path.join(save_path, f"slice_{i + slice_offset}.png"))
             mri_segmentation_split(img_slice, pred_slice, rotate=rotate).save(
-                os.path.join(split_path, f"slice_{i}.png"))
+                os.path.join(split_path, f"slice_{i + slice_offset}.png"))
 
     # Standalone ASSD extracts triangle surfaces in memory.
     assd_cache = {}
@@ -640,9 +649,9 @@ def compute_evaluation(
                 slice_seg = crop_from_segmentation_mask_with_ratio(slice_seg, mask, ratio=ratio)
                 slice_seg = segmentation_map_slice_with_color_map(slice_seg, rotate=rotate)
                 error_map_img = error_map_slice_with_color_map(img, error_map, alpha=0.8, rotate=rotate)
-                output_path = os.path.join(save_path_error, f"slice_{i}.png")
+                output_path = os.path.join(save_path_error, f"slice_{i + slice_offset}.png")
                 error_map_img.save(output_path)
-                output_path = os.path.join(save_path_seg, f"slice_{i}.png")
+                output_path = os.path.join(save_path_seg, f"slice_{i + slice_offset}.png")
                 slice_seg.save(output_path)
                 print(output_path)
 
@@ -690,11 +699,16 @@ def compute_evaluation(
             writer = csv.writer(f, delimiter=" ")
             writer.writerow(header)
             for i in range(len(predicted_flows)):
-                flow_image = load_voxel_displacement(
-                    predicted_flows[i], units=config.get("flow_units", "auto")
-                )
-                linear = torch.as_tensor(flow_image.affine[:3, :3].copy(), dtype=torch.float32)
                 age = ground_truth_sessions[i][0]
+                try:
+                    flow_image = load_voxel_displacement(
+                        predicted_flows[i], units=flow_units or config.get("flow_units", "auto")
+                    )
+                except (OSError, EOFError, zlib.error) as error:   # corrupted .nii.gz: keep the time axis
+                    print(f"WARNING: unreadable flow {predicted_flows[i]} ({error}); NaN row, no slice")
+                    writer.writerow([age, float("nan"), float("nan")])
+                    continue
+                linear = torch.as_tensor(flow_image.affine[:3, :3].copy(), dtype=torch.float32)
                 flow = flow_image.data
                 row = [age]
                 # Preserve physical magnitude; Jacobian and grids use voxel vectors.
@@ -721,7 +735,10 @@ def compute_evaluation(
                 brain_slice = get_slice(torch.from_numpy(brain_mask), slice_idx, plane_idx=plane_idx)
                 neg_mask = (jdet_slice < 0) & brain_slice
                 mask = np.max(mask.squeeze(0).numpy(), axis=slice_spatial_axis(plane_idx))
-                jdet_log = np.log(np.clip(jdet_slice, 1e-8, None))
+                # jdet is det(grad phi) of the pull-back map (warped(x) = I0(phi(x))), i.e. the local
+                # volume ratio V_t0 / V_t. Show the forward change log(V_t / V_t0) = -log J, consistent
+                # with the forward grid: green (< 0) = compression, pink (> 0) = expansion from t0 to t.
+                jdet_log = -np.log(np.clip(jdet_slice, 1e-8, None))
                 jdet_log = crop_from_segmentation_mask_with_ratio(jdet_log, mask=mask, ratio=ratio)
                 neg_mask = crop_from_segmentation_mask_with_ratio(neg_mask, mask=mask, ratio=ratio)
 
@@ -742,16 +759,19 @@ def compute_evaluation(
                 # --- Composite overlay on grayscale ---
                 base = gray_pil.convert("RGBA")
                 composite = Image.alpha_composite(base, overlay_pil)
-                composite.save(os.path.join(image_save_path, f"slice_{i}.png"))
-                flow_slice = get_slice(flow, slice_idx=slice_idx, plane_idx=plane_idx)
-                masked_data = crop_from_segmentation_mask_with_ratio(flow_slice, mask=mask, ratio=ratio)
-                masked_data = torch.Tensor(masked_data).unsqueeze(0)
-                masked_data = masked_data[:, :-1, ...]
-
-                xy = registration.displacement2grid(masked_data).squeeze(0)
-                grid_plot, _ = visualize.plt_grid(xy=xy, ratio=ratio)
-                grid_plot = grid_plot.rotate(180)
-                grid_plot.save(os.path.join(grid_save_path, f"slice_{i}.png"))
+                composite.save(os.path.join(image_save_path, f"slice_{i + slice_offset}.png"))
+                # Forward grid. The flow is the pull-back map phi = id + u
+                # (warped(x) = I0(phi(x))), so the t0 grid seen at time t is made of
+                # the level sets of phi's in-plane components, not of the points x + u(x).
+                flow_slice = get_slice(flow, slice_idx=slice_idx, plane_idx=plane_idx)  # (3, h, w)
+                in_plane = [a for a in range(3) if a != slice_spatial_axis(plane_idx)]
+                pixel_coords = np.meshgrid(*(np.arange(n) for n in flow_slice.shape[1:]), indexing="ij")
+                phi_slice = np.stack([pixel_coords[c] + flow_slice[a] for c, a in enumerate(in_plane)])
+                phi_slice = crop_from_segmentation_mask_with_ratio(phi_slice, mask=mask, ratio=ratio, value=np.nan)
+                phi_slice = np.rot90(phi_slice, 1, axes=(1, 2))  # same orientation as the Jacobian slice
+                grid_plot = visualize.plt_forward_grid(phi_slice, spacing=grid_spacing,
+                                                       linewidth=0.6 if grid_spacing < 2 else 0.8)
+                grid_plot.save(os.path.join(grid_save_path, f"slice_{i + slice_offset}.png"))
 
                 all_slices.append(np.array(composite))
                 # Write CSV row
@@ -765,7 +785,8 @@ def compute_evaluation(
             for i in range(n):
                 im = axs[i].imshow(all_slices[i], cmap=cmap, norm=norm)
                 axs[i].axis('off')
-            fig.colorbar(im, ax=axs, orientation='vertical', fraction=0.02)
+            fig.colorbar(im, ax=axs, orientation='vertical', fraction=0.02,
+                         label='log volume change t0 → t  (green: compression, pink: expansion)')
             plt.savefig(os.path.join(image_save_path, f'jacobian_all.png'), bbox_inches='tight')
 
     # Build predicted surfaces when requested or needed for GI computation.
@@ -821,7 +842,7 @@ if __name__ == '__main__':
     parser.add_argument(
         '--dataset_yaml',
         type=str,
-        default='data/babofet_fabienne.yaml',
+        default='data/macaque.yaml',
         help='Path to the dataset YAML file.',
     )
     parser.add_argument(
@@ -875,6 +896,19 @@ if __name__ == '__main__':
         '--subject_id',
         help='Subject to evaluate when the manifest contains multiple subjects.',
     )
+    parser.add_argument(
+        '--flow_units', choices=('auto', 'voxel', 'ras_mm', 'voxel_mm'), default=None,
+        help='Units of the exported flows (overrides flow_units of the dataset yaml). '
+             'Baseline exports (SVF-LIN, SVF-INT, MLP, NODER, HH) use voxel_mm.',
+    )
+    parser.add_argument(
+        '--out_name',
+        help='Output folder name under methods/results/<dataset>/ (default: basename of --pred).',
+    )
+    parser.add_argument(
+        '--grid_spacing', type=float, default=1.0,
+        help='Spacing of the forward-grid lines, in t0 voxels (1 = one line per voxel, no subsampling).',
+    )
     args = parser.parse_args()
     compute_evaluation(
         dataset_yaml=args.dataset_yaml,
@@ -890,4 +924,7 @@ if __name__ == '__main__':
         compute_assd=args.assd,
         split=args.split,
         subject_id=args.subject_id,
+        flow_units=args.flow_units,
+        out_name=args.out_name,
+        grid_spacing=args.grid_spacing,
     )

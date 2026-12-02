@@ -1,7 +1,4 @@
-"""Sinusoidal position embeddings for scalar time or age values.
-
-Author : Florian Scalvini
-"""
+"""Sinusoidal position embeddings for scalar time or age values."""
 
 import torch
 import torch.nn as nn
@@ -25,7 +22,6 @@ class SinusoidalPositionEmbeddings(nn.Module):
     """
 
     def __init__(self, embed_dim: int, max_periods: int = 10000) -> None:
-        """Set the embedding width and maximum sinusoidal period."""
         super().__init__()
         self.embed_dim = embed_dim
         self.max_periods = max_periods

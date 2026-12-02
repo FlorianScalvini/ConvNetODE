@@ -94,7 +94,7 @@ def parse_args() -> Namespace:
     parser.add_argument(
         "--dataset",
         type=str,
-        default="./data/macaque.yaml",
+        default="/home/florian/PyCharmMiscProject/data/newengland.yaml",
         help="Path to the dataset configuration file.",
     )
     parser.add_argument(
@@ -128,26 +128,26 @@ def parse_args() -> Namespace:
     parser.add_argument(
         "--learning_rate",
         type=float,
-        default=0.0001,
+        default=1e-4,
         help="Optimizer learning rate.",
     )
     parser.add_argument(
         "--gradient_clip_norm",
         type=float,
-        default=.5,
+        default=.1,
         help="Maximum gradient norm (0 disables clipping).",
     )
     parser.add_argument(
         "--lambda_seg",
         type=float,
-        default=1.0,
+        default=0.0,
         help="Weight for the segmentation loss term.",
     )
 
     parser.add_argument(
         "--lambda_sim",
         type=float,
-        default=0.0,
+        default=1.0,
         help="Weight for the image-similarity loss term.",
     )
     parser.add_argument(
@@ -178,8 +178,25 @@ def parse_args() -> Namespace:
     parser.add_argument(
         "--check_val_every_n_epoch",
         type=int,
-        default=20,
+        default=5,
         help="Run validation every N epochs.",
+    )
+    parser.add_argument(
+        "--init_weights",
+        type=str,
+        default=None,
+        help="Model weights (*_registration.pt) to start from, with a fresh optimizer/scheduler.",
+    )
+    parser.add_argument(
+        "--step_jitter",
+        type=float,
+        default=0.02,
+        help="Training only: RK4 step drawn uniformly in step_time*(1 +/- jitter) (e.g. 0.2). Eval keeps step_time.",
+    )
+    parser.add_argument(
+        "--grad_checkpoint",
+        action="store_true",
+        help="Activation checkpointing (same results, ~30%% slower, much less GPU memory).",
     )
     parser.add_argument(
         "--checkpoint_every_n_steps",
@@ -245,7 +262,14 @@ def main(args: Namespace) -> None:
         gradient_clip_norm=args.gradient_clip_norm,
         shape=config["rsize"],
         step_time=0.05,
+        grad_checkpoint=args.grad_checkpoint,
+        step_jitter=args.step_jitter,
     )
+    if args.init_weights is not None:
+        training_module.model.load_state_dict(
+            torch.load(args.init_weights, map_location="cpu"), strict=True
+        )
+        print(f"Initialised model weights from {args.init_weights}")
 
     # --- Trainer ---
     trainer: pl.Trainer = pl.Trainer(
@@ -264,7 +288,7 @@ def main(args: Namespace) -> None:
         check_val_every_n_epoch=args.check_val_every_n_epoch,
         enable_progress_bar=True,
     )
-    
+    #training_module.model.load_state_dict(torch.load("/home/florian/PyCharmMiscProject/results/babofet/train/26_21_11_14/last_registration.pt"))
     trainer.fit(model=training_module, datamodule=datamodule, ckpt_path=args.checkpoint if args.checkpoint is not None else None)
 
 
