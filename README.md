@@ -23,6 +23,38 @@ python -m pip install -r requirements.txt
 
 For GPU use, install the PyTorch/TorchVision build that matches your system using the [PyTorch installation selector](https://pytorch.org/get-started/locally/). The requirements file does not pin versions or choose a GPU build.
 
+## Try it on synthetic data
+
+The anatomical datasets used in the paper cannot be shared. The notebook [`notebooks/synthetic_demo.ipynb`](notebooks/synthetic_demo.ipynb) runs the whole pipeline on a synthetic longitudinal sequence written in exactly the same format (NIfTI images, label maps, JSON manifest, dataset YAML). As for the atlases, the model is fitted to a single sequence: one subject scanned 6 times at irregular, fake gestational ages (20–40 weeks).
+
+1. **Generate** the sequence.
+2. **Look** at it: 2-D slices of the images and labels, and 3-D surfaces with their gyrification index (GI).
+3. **Train** ConvNetODE by calling `src/train.py`. Its output (Lightning messages, progress bar) is shown in the notebook and copied to `notebooks/train_synthetic_<shape>.log`.
+4. **Predict** the continuous trajectory from the first scan to the last one, including ages between scans.
+5. **Evaluate** it at every scan (Dice, GI, volume) and show the forward grid and the local volume change along the trajectory.
+
+`SHAPE`, at the top of the notebook, selects the sequence:
+
+| `SHAPE` | What changes over time | Labels |
+|---|---|---|
+| `"folding"` (default) | A toy foetal brain grows; primary sulci appear and deepen, secondary sulci appear later; the ventricles shrink; the white-matter contrast changes (myelination). | CSF, cortex, white matter, ventricles |
+| `"sphere2cube"` | A sphere grows and turns into a rounded cube; an off-centre nucleus moves with it. | shell, core, nucleus |
+
+```bash
+jupyter notebook notebooks/synthetic_demo.ipynb
+```
+
+Training runs 1000 epochs on a 64³ volume: 56 min on one RTX 3090 for `"folding"`, with a final validation Dice of 0.98. To reuse a finished run, set `RUN_DIR` in the training cell to its folder (`results/synthetic_<shape>/train/<timestamp>`); the training is then skipped.
+
+The generator can also be used without the notebook. It writes one `image.nii.gz` and one `labels.nii.gz` per session, plus `data.json`, `labels_metadata.json` and `config.yaml` (64³ voxels of 1 mm, `t0` = 20 and `tn` = 40 weeks), which `src/train.py` reads like any dataset YAML. The training options below are those of the notebook:
+
+```bash
+python notebooks/synthetic_data.py --shape folding --out_dir notebooks/synthetic
+python src/train.py --dataset notebooks/synthetic/synthetic_folding/config.yaml \
+  --lambda_seg 1 --lambda_sim 0 --lambda_reg 1 --lambda_jac 8 \
+  --learning_rate 5e-4 --max_epochs 1000 --check_val_every_n_epoch 50
+```
+
 ## Prepare data
 
 Training uses NIfTI MRI scans, segmentation labels, two JSON manifests, and a YAML config. Each subject needs at least two sessions.
@@ -137,6 +169,9 @@ src/
   train.py     command-line training entry point
   test.py      evaluation of a trained model on test_json
   predict.py   inference on any manifest
+notebooks/
+  synthetic_data.py     generator of synthetic longitudinal sequences
+  synthetic_demo.ipynb  end-to-end example on synthetic data
 ```
 
 The registration model lives in `model/`; reusable registration operations

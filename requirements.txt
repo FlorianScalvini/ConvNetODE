@@ -22,3 +22,6 @@ vtk
 
 # Used by preprocessing and analysis scripts
 nilearn
+
+# Synthetic example notebook
+jupyter
