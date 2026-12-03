@@ -126,7 +126,7 @@ val_json: data.json                # all 7 sessions
 # all other keys as in macaque.yaml
 ```
 
-## Train
+## Fit
 
 ```bash
 python src/train.py --dataset data/macaque.yaml
